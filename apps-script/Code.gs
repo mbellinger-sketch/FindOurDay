@@ -1,5 +1,8 @@
 // Find our day: shareable events + live availability (no login for friends)
-// Backend for the phone page (index.html). Deploy: Execute as Me, access Anyone.
+// Backend for the phone page (index.html). Deploy as a web app: Execute as Me, access Anyone.
+// Only this one file is needed in the Apps Script project.
+// Where the phone page lives (GitHub Pages). Used only for the "Open the app" button.
+var SITE_URL = 'https://mbellinger-sketch.github.io/FindOurDay/';
 var DEFAULT_DAYS = 56;               // dates offered when an event has no range
 var MAX_DAYS = 120;                  // longest range an event can offer
 var STALE_MS = 30 * 60 * 1000;       // re-read a calendar after 30 minutes
@@ -17,11 +20,13 @@ function doPost(e) {
 function doGet(e) {
   var p = (e && e.parameter) || {};
   if (p.api) return json(handle({ action: p.api, room: p.room }));   // read-only GET, e.g. ?api=room&room=x
-  // Old-style page still works: ...exec?room=name
-  var t = HtmlService.createTemplateFromFile('Index');
-  t.room = safeJson(cleanRoom(p.room || 'friends'));
-  t.url = safeJson(ScriptApp.getService().getUrl());
-  return t.evaluate().setTitle('Find our day')
+  // Someone opened the script link itself: show a short status page that points to the app.
+  var app = SITE_URL + (p.room || p.e ? '?e=' + encodeURIComponent(cleanRoom(p.room || p.e)) : '');
+  var html = '<div style="font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:420px;margin:60px auto;padding:0 20px;color:#3e3428;text-align:center">' +
+    '<div style="font-size:56px">🗓️</div><h2 style="margin:8px 0">Find our day is running ✅</h2>' +
+    '<p>This is the behind-the-scenes link. Put it in <b>config.js</b> on GitHub. Friends use the app link instead.</p>' +
+    '<p><a href="' + app + '" target="_top" style="display:inline-block;padding:12px 22px;border-radius:99px;background:#a16c36;color:#fff;text-decoration:none;font-weight:700">Open the app</a></p></div>';
+  return HtmlService.createHtmlOutput(html).setTitle('Find our day')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 function json(obj) {
@@ -47,7 +52,6 @@ function handle(b) {
   }
 }
 
-function safeJson(v) { return JSON.stringify(v).replace(/</g, '\\u003c'); }
 function cleanRoom(r) { return String(r || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40) || 'friends'; }
 function cleanName(n) {
   n = String(n || '').replace(/\s+/g, ' ').trim().slice(0, 30);
@@ -220,7 +224,6 @@ function setDays(room, name, days) {
   });
   return getRoom(room);
 }
-function setDay(room, name, date, value) { var c = {}; c[date] = value; return setDays(room, name, c); } // old page
 
 function setWindow(room, win) {
   room = cleanRoom(room);

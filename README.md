@@ -39,7 +39,9 @@ Easiest on a computer.
    - It asks to *connect to an external service* (to read calendar links people paste) and to *store data* (events and answers).
 6. Copy the **Web app URL**. It looks like `https://script.google.com/macros/s/AKfy…/exec`.
 
-**Check it works:** open that URL with `?api=room&room=test` added to the end. You should see text starting with `{"room":"test"`.
+**Check it works:** open the Web app URL. You should see **"Find our day is running ✅"**. You can also add `?api=room&room=test` to the end of it, which should show text starting with `{"room":"test"`.
+
+Only `Code.gs` is needed in the Apps Script project. There's no `Index.html`.
 
 ## Step 3: Connect the page to your script
 

@@ -357,7 +357,8 @@ summary{cursor:pointer;font-weight:600;color:var(--ink)}
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="config.js"></script>
+<!-- Always load the newest config.js (phones otherwise keep an old copy for a while) -->
+<script>document.write('<script src="config.js?t=' + Date.now() + '"><\/script>');</script>
 <script>
 /* The Google Apps Script web app link (ends in /exec) is set in config.js */
 var API_URL = String(window.FIND_OUR_DAY_API_URL || '').trim();

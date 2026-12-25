@@ -81,17 +81,21 @@ Only `Code.gs` is needed in the Apps Script project. There's no `Index.html`.
 
 ## Good to know
 
-- **Anyone with an event link can add or change answers.** It's built for friends, with no logins.
+- **No logins, but answers are protected.** Each phone gets a private key when it joins, so only that phone (or the host) can change that person's answers. The phone that creates an event is the host: only it can edit the event, lock in the day or remove people. To use another phone, open **Settings › Use on another phone** and send yourself the personal link.
+- **Locking in the day:** the host taps 🔒 **Lock in this day**. Everyone then sees "It's on!" with Add to calendar buttons.
 - **Calendar links** that people paste are kept in your script's storage. Friends only see which times are busy, never event details.
 - **Old events are deleted** 30 days after their last date.
-- **Limits:** up to 40 people per event and 120 days per event. The script uses your Google account's free Apps Script quota, which is plenty for friend groups.
+- **Limits:** up to 40 people per event, 120 days per event, about 60 changes a minute per event and 40 new events an hour. The script uses your Google account's free Apps Script quota, which is plenty for friend groups.
 - **iMessage preview:** every link shows the same "Find our day" card. The share message adds the event's emoji and name.
 - **Preview mode:** if `config.js` is empty, the page still works but only saves on that phone. Handy for trying it out.
+
+See [TESTING.md](TESTING.md) for what ten testers asked for and what changed.
 
 ## Files
 
 ```
 index.html             the app (one page)
+TESTING.md             tester feedback and what changed
 config.js              your Apps Script link goes here
 og.jpg                 link preview image for iMessage
 icon.png, icon-512.png Home Screen icons

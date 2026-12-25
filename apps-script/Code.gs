@@ -11,6 +11,10 @@ var WINDOW_SLOTS = { evening: 'e', daytime: 'ma', any: 'mae' }; // older events 
 function normSlots(v) { v = String(v || ''); return 'mae'.split('').filter(function (c) { return v.indexOf(c) > -1; }).join(''); }
 
 // ---------- web entry points ----------
+var API_VERSION = 3;
+var MAX_PEOPLE = 40;
+var MAX_EVENTS = 300;
+
 // POST {action, room, ...} as text/plain JSON  ->  JSON reply
 function doPost(e) {
   var body = {};
@@ -19,13 +23,13 @@ function doPost(e) {
 }
 function doGet(e) {
   var p = (e && e.parameter) || {};
-  if (p.api) return json(handle({ action: p.api, room: p.room }));   // read-only GET, e.g. ?api=room&room=x
+  if (p.api) return json(handle({ action: p.api === 'room' ? 'room' : '', room: p.room }));   // read-only GET, e.g. ?api=room&room=x
   // Someone opened the script link itself: show a short status page that points to the app.
   var app = SITE_URL + (p.room || p.e ? '?e=' + encodeURIComponent(cleanRoom(p.room || p.e)) : '');
   var html = '<div style="font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:420px;margin:60px auto;padding:0 20px;color:#3e3428;text-align:center">' +
     '<div style="font-size:56px">🗓️</div><h2 style="margin:8px 0">Find our day is running ✅</h2>' +
     '<p>This is the behind-the-scenes link. Put it in <b>config.js</b> on GitHub. Friends use the app link instead.</p>' +
-    '<p><a href="' + app + '" target="_top" style="display:inline-block;padding:12px 22px;border-radius:99px;background:#a16c36;color:#fff;text-decoration:none;font-weight:700">Open the app</a></p></div>';
+    '<p><a href="' + app + '" target="_top" style="display:inline-block;padding:12px 22px;border-radius:99px;background:#8f5e2c;color:#fff;text-decoration:none;font-weight:700">Open the app</a></p></div>';
   return HtmlService.createHtmlOutput(html).setTitle('Find our day')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
@@ -33,28 +37,43 @@ function json(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
 var ACTIONS = {
-  room: function (b) { return getRoom(b.room); },
-  create: function (b) { return createEvent(b); },
+  room: function (b) { return getRoom(b.room, b); },
+  create: function (b) { limit('create', 40, 3600); return createEvent(b); },
   update: function (b) { return updateEvent(b.room, b); },
-  join: function (b) { return addMember(b.room, b.name); },
-  leave: function (b) { return removeMember(b.room, b.name); },
-  days: function (b) { return setDays(b.room, b.name, b.days); },
-  window: function (b) { return setWindow(b.room, b.window); },
-  link: function (b) { return linkCalendar(b.room, b.name, b.url); },
-  unlink: function (b) { return unlinkCalendar(b.room, b.name); }
+  finalize: function (b) { return finalizeEvent(b.room, b); },
+  join: function (b) { return addMember(b.room, b.name, b); },
+  leave: function (b) { return removeMember(b.room, b.name, b); },
+  days: function (b) { return setDays(b.room, b.name, b.days, b); },
+  window: function (b) { return setWindow(b.room, b.window, b); },
+  link: function (b) { return linkCalendar(b.room, b.name, b.url, b); },
+  unlink: function (b) { return unlinkCalendar(b.room, b.name, b); },
+  resync: function (b) { return resyncCalendar(b.room, b.name, b); },
+  prefs: function (b) { return setPrefs(b.room, b.name, b); }
 };
 function handle(b) {
   try {
-    if (!ACTIONS[b.action]) throw new Error('Unknown action.');
+    if (!b || !ACTIONS[b.action]) throw new Error('Unknown action.');
+    if (b.action !== 'room' && b.action !== 'create') limit('w|' + cleanRoom(b.room), 60, 60);
     return ACTIONS[b.action](b);
   } catch (err) {
     return { error: String(err && err.message || err).replace(/^Error: /, '') };
   }
 }
 
+// Simple rate limit so one prankster can't flood an event or use up the owner's Google quota.
+function limit(name, max, seconds) {
+  var cache = CacheService.getScriptCache(), k = 'rl|' + name, n = +(cache.get(k) || 0);
+  if (n >= max) throw new Error('Too many changes at once. Wait a minute and try again.');
+  cache.put(k, String(n + 1), seconds);
+}
+
 function cleanRoom(r) { return String(r || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40) || 'friends'; }
 function cleanName(n) {
-  n = String(n || '').replace(/\s+/g, ' ').trim().slice(0, 30);
+  n = String(n || '');
+  if (n.normalize) n = n.normalize('NFKC');
+  // drop invisible and control characters so "Ma​ya" can't pose as "Maya"
+  n = n.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202f\u205f-\u206f\ufeff]/g, '');
+  n = n.replace(/\s+/g, ' ').trim().slice(0, 30);
   if (!n) throw new Error('Enter a name.');
   return n;
 }
@@ -63,6 +82,8 @@ function cleanDate(d) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || isNaN(Date.parse(d + 'T00:00:00Z'))) throw new Error('Bad date.');
   return d;
 }
+function newKey() { return Utilities.getUuid().replace(/-/g, ''); }
+function randomId(n) { return newKey().replace(/[^a-z0-9]/g, '').slice(0, n); }
 
 // ---------- storage ----------
 function store() { return PropertiesService.getScriptProperties(); }
@@ -79,10 +100,24 @@ function memberKeys(room, all) {
   return Object.keys(all || store().getProperties()).filter(function (k) { return k.indexOf(prefix) === 0; });
 }
 
+// ---------- who may change what (no logins: each phone keeps a private key) ----------
+// The phone that made an event keeps its hostKey; each person's phone keeps their own key.
+function isHost(ev, b) { return !!(ev && ev.hostKey && b && b.hostKey && b.hostKey === ev.hostKey); }
+function needHost(ev, b) {
+  if (ev && ev.hostKey && !isHost(ev, b)) throw new Error('Only the host can change the event.');
+}
+// Returns the key to hand back to this phone if it just claimed an older, unprotected entry.
+function needMember(m, ev, b) {
+  if (!m.key) { m.key = newKey(); return m.key; }          // first phone to use an old entry claims it
+  if (b && b.key === m.key) return '';
+  if (isHost(ev, b)) return '';
+  throw new Error(m.name + ' is already answering from another phone. Pick a different name, or open ' + m.name + '\'s personal link.');
+}
+
 // ---------- events ----------
 function cleanEvent(b, old) {
   old = old || {};
-  var title = String(b.title != null ? b.title : old.title || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  var title = String(b.title != null ? b.title : old.title || '').replace(/[\u0000-\u001f]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
   if (!title) throw new Error('Give your event a name.');
   var emoji = Array.from(String(b.emoji != null ? b.emoji : old.emoji || '🎉')).slice(0, 4).join('') || '🎉';
   var from = cleanDate(b.from || old.from), to = cleanDate(b.to || old.to);
@@ -91,17 +126,26 @@ function cleanEvent(b, old) {
   if (to < todayStr()) throw new Error('Those dates are in the past.');
   var slots = normSlots(b.slots != null ? b.slots : old.slots || WINDOW_SLOTS[b.window] || WINDOW_SLOTS[old.window] || 'mae');
   if (!slots) throw new Error('Pick at least one time of day.');
-  var host = b.host != null ? String(b.host).replace(/\s+/g, ' ').trim().slice(0, 30) : (old.host || '');
-  return { title: title, emoji: emoji, from: from, to: to, slots: slots, host: host, created: old.created || Date.now() };
+  var host = old.host || (b.host != null ? cleanName(b.host) : '');
+  var ev = { title: title, emoji: emoji, from: from, to: to, slots: slots, host: host, created: old.created || Date.now() };
+  if (old.hostKey) ev.hostKey = old.hostKey;
+  if (old.final && old.final.date >= from && old.final.date <= to) ev.final = old.final;
+  return ev;
 }
 
 function createEvent(b) {
   var ev = cleanEvent(b);
-  var base = ev.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'plans';
+  ev.hostKey = newKey();
+  var base = ev.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || 'plans';
   var room = withLock(function () {
-    sweepOld();
+    var all = store().getProperties();
+    if (Object.keys(all).filter(function (k) { return k.indexOf('e|') === 0; }).length >= MAX_EVENTS) {
+      sweepOld();
+      all = store().getProperties();
+      if (Object.keys(all).filter(function (k) { return k.indexOf('e|') === 0; }).length >= MAX_EVENTS) throw new Error('Too many events right now. Try again later.');
+    } else sweepOld();
     for (var i = 0; i < 20; i++) {
-      var id = base + '-' + Math.random().toString(36).slice(2, 6);
+      var id = base + '-' + randomId(10);           // hard to guess
       if (!store().getProperty(ekey(id))) {
         store().setProperty(ekey(id), JSON.stringify(ev));
         return id;
@@ -109,21 +153,48 @@ function createEvent(b) {
     }
     throw new Error('Try again.');
   });
-  if (ev.host) addMember(room, ev.host);
-  var out = getRoom(room);
-  out.room = room;
+  var memberKey = '';
+  if (ev.host) {
+    memberKey = newKey();
+    withLock(function () {
+      store().setProperty(mkey(room, ev.host), JSON.stringify({ name: ev.host, days: {}, joined: Date.now(), key: memberKey }));
+    });
+  }
+  var out = getRoom(room, { hostKey: ev.hostKey, key: memberKey });
+  out.room = room; out.hostKey = ev.hostKey; out.key = memberKey;
   return out;
 }
 
 function updateEvent(room, b) {
   room = cleanRoom(room);
   withLock(function () {
-    var old = readJson(ekey(room)) || { title: room, from: todayStr(), to: addDays(todayStr(), DEFAULT_DAYS - 1) };
+    var old = readJson(ekey(room));
+    if (!old) throw new Error('This event doesn\'t exist or has ended.');
+    needHost(old, b);
     var ev = cleanEvent(b, old);
     store().setProperty(ekey(room), JSON.stringify(ev));
   });
-  return getRoom(room);
+  return getRoom(room, b);
 }
+
+// The host locks in the day: { date, slot: 'm' | 'a' | 'e' | '' (all day) }, or { clear: true } to reopen.
+function finalizeEvent(room, b) {
+  room = cleanRoom(room);
+  withLock(function () {
+    var ev = readJson(ekey(room));
+    if (!ev) throw new Error('This event doesn\'t exist or has ended.');
+    needHost(ev, b);
+    if (b.clear) delete ev.final;
+    else {
+      var date = cleanDate(b.date), slot = normSlots(b.slot).slice(0, 1);
+      if (date < ev.from || date > ev.to) throw new Error('That date isn\'t part of this event.');
+      ev.final = { date: date, slot: slot, at: Date.now() };
+    }
+    store().setProperty(ekey(room), JSON.stringify(ev));
+  });
+  return getRoom(room, b);
+}
+
 function roomSlots(ev, all, room) {
   if (ev) return normSlots(ev.slots || WINDOW_SLOTS[ev.window] || 'mae') || 'mae';
   return WINDOW_SLOTS[all['w|' + room]] || 'mae';
@@ -152,115 +223,182 @@ function roomDates(ev, today) {
   return dates;
 }
 
-function getRoom(room) {
+// b may carry this phone's key / hostKey; the reply then says who this phone is.
+function getRoom(room, b) {
   room = cleanRoom(room);
   var all = store().getProperties(); // one read per refresh, to stay inside the daily quota
   var ev = all[ekey(room)] ? JSON.parse(all[ekey(room)]) : null;
+  var keys = memberKeys(room, all);
+  if (!ev && !keys.length) throw new Error('This event doesn\'t exist or has ended.');
   var slots = roomSlots(ev, all, room), today = todayStr(), started = Date.now();
   var dates = roomDates(ev, today);
   var span = 'v2|' + (dates[0] || '') + '|' + (dates[dates.length - 1] || '');
-  var members = memberKeys(room, all).map(function (key) {
+  var refreshed = 0, you = '';
+  var members = keys.map(function (key) {
     var m = JSON.parse(all[key]);
     var stale = m.feed && dates.length && (Date.now() - (m.synced || 0) > STALE_MS || m.span !== span);
-    if (stale && Date.now() - started < 15000) m = syncMember(key, dates, span) || m;
+    if (stale && refreshed < 3 && Date.now() - started < 15000) { refreshed++; m = syncMember(key, dates, span) || m; }
+    if (b && b.key && m.key === b.key) you = m.name;
     return m;
   });
   members.sort(function (a, b) { return (a.joined || 0) - (b.joined || 0) || a.name.localeCompare(b.name); });
   return {
-    room: room,
-    event: ev ? { title: ev.title, emoji: ev.emoji, host: ev.host, from: ev.from, to: ev.to, slots: slots } : null,
-    slots: slots, dates: dates, today: today,
+    version: API_VERSION, room: room, zone: groupZone(),
+    event: ev ? { title: ev.title, emoji: ev.emoji, host: ev.host, from: ev.from, to: ev.to, slots: slots,
+                  final: ev.final || null, protected: !!ev.hostKey } : null,
+    slots: slots, dates: dates, today: today, maxPeople: MAX_PEOPLE,
+    you: you, isHost: isHost(ev, b),
     window: { e: 'evening', ma: 'daytime' }[slots] || 'any',   // for the older Apps Script page
-    // The calendar link itself is never sent to the page.
+    // Calendar links and private keys are never sent to the page.
     members: members.map(function (m) {
       var bs = m.busySlots || {};
-      return { name: m.name, days: m.days || {}, linked: !!m.feed, busySlots: bs,
-               // dates where every offered time is busy (older page)
+      return { name: m.name, days: m.days || {}, linked: !!m.feed, busySlots: bs, locked: !!m.key,
+               updated: m.updated || m.joined || 0, calMode: m.calMode || 'free',
                busy: Object.keys(bs).filter(function (d) { return slots.split('').every(function (c) { return bs[d].indexOf(c) > -1; }); }),
                synced: m.synced || 0, error: m.error || '' };
     })
   };
 }
+function withKey(out, key) { if (key) out.key = key; return out; }
 
-function addMember(room, name) {
+function addMember(room, name, b) {
   room = cleanRoom(room); name = cleanName(name);
+  var ev = readJson(ekey(room)), given = '';
+  if (!ev && !memberKeys(room).length) throw new Error('This event doesn\'t exist or has ended.');
   withLock(function () {
-    var key = mkey(room, name);
-    if (store().getProperty(key)) return;
-    if (memberKeys(room).length >= 40) throw new Error('This event is full (40 people).');
-    store().setProperty(key, JSON.stringify({ name: name, days: {}, joined: Date.now() }));
+    var key = mkey(room, name), m = readJson(key);
+    if (m) { given = needMember(m, ev, b); if (given) store().setProperty(key, JSON.stringify(m)); return; }
+    if (memberKeys(room).length >= MAX_PEOPLE) throw new Error('This event is full (' + MAX_PEOPLE + ' people). The host can remove people who aren\'t coming.');
+    given = newKey();
+    store().setProperty(key, JSON.stringify({ name: name, days: {}, joined: Date.now(), key: given }));
   });
-  return getRoom(room);
+  return withKey(getRoom(room, { key: given || (b && b.key), hostKey: b && b.hostKey }), given);
 }
 
-function removeMember(room, name) {
+// Removes yourself, or (host only) someone else.
+function removeMember(room, name, b) {
   room = cleanRoom(room);
-  withLock(function () { store().deleteProperty(mkey(room, cleanName(name))); });
-  return getRoom(room);
+  var ev = readJson(ekey(room));
+  withLock(function () {
+    var key = mkey(room, cleanName(name)), m = readJson(key);
+    if (!m) return;
+    if (m.key && !(b && b.key === m.key) && !isHost(ev, b)) throw new Error('Only ' + m.name + ' or the host can remove ' + m.name + '.');
+    store().deleteProperty(key);
+  });
+  return getRoom(room, b);
 }
 
-// days: { 'yyyy-MM-dd': 'y' | 'n' | '' }   ('' = clear)
-function setDays(room, name, days) {
+// days: { 'yyyy-MM-dd': 'y' | 'n' | 'mae' letters | '' }   ('' = clear)
+function setDays(room, name, days, b) {
   room = cleanRoom(room); name = cleanName(name);
+  var ev = readJson(ekey(room)), given = '';
+  if (!ev && !memberKeys(room).length) throw new Error('This event doesn\'t exist or has ended.');
   var changes = days && typeof days === 'object' ? days : {};
   var keys = Object.keys(changes);
   if (keys.length > MAX_DAYS) throw new Error('Too many days at once.');
+  var today = todayStr(), from = ev ? ev.from : today, to = ev ? ev.to : addDays(today, DEFAULT_DAYS - 1);
   keys.forEach(cleanDate);
+  keys = keys.filter(function (d) { return d >= from && d <= to; });   // only dates this event offers
   withLock(function () {
     var key = mkey(room, name), m = readJson(key);
     if (!m) {
-      if (memberKeys(room).length >= 40) throw new Error('This event is full (40 people).');
-      m = { name: name, days: {}, joined: Date.now() };
-    }
+      if (memberKeys(room).length >= MAX_PEOPLE) throw new Error('This event is full (' + MAX_PEOPLE + ' people).');
+      m = { name: name, days: {}, joined: Date.now(), key: newKey() }; given = m.key;
+    } else given = needMember(m, ev, b);
     keys.forEach(function (d) {
       var v = changes[d];
       // 'y' = free all day, 'n' = can't, or the free times as letters: m(orning) a(fternoon) e(vening)
       var t = v === 'y' || v === 'n' ? v : normSlots(v);
       if (t) m.days[d] = t; else delete m.days[d];
     });
-    var today = todayStr();
     Object.keys(m.days).forEach(function (d) { if (d < today) delete m.days[d]; });
+    m.updated = Date.now();
     store().setProperty(key, JSON.stringify(m));
   });
-  return getRoom(room);
+  return withKey(getRoom(room, { key: given || (b && b.key), hostKey: b && b.hostKey }), given);
 }
 
-function setWindow(room, win) {
+function setWindow(room, win, b) {   // older page only
   room = cleanRoom(room);
   if (!WINDOW_SLOTS[win]) throw new Error('Bad time of day.');
   withLock(function () {
-    store().setProperty('w|' + room, win);
     var ev = readJson(ekey(room));
+    needHost(ev, b);
+    store().setProperty('w|' + room, win);
     if (ev) { ev.slots = WINDOW_SLOTS[win]; delete ev.window; store().setProperty(ekey(room), JSON.stringify(ev)); }
   });
-  return getRoom(room);
+  return getRoom(room, b);
 }
 
-function linkCalendar(room, name, url) {
-  room = cleanRoom(room); name = cleanName(name);
+function checkFeedUrl(url) {
   url = String(url || '').trim().replace(/^webcals?:\/\//i, 'https://');
   if (!/^https:\/\/\S+$/i.test(url) || url.length > 1000) throw new Error('Paste a link that starts with https:// or webcal://');
-  var dates = roomDates(readJson(ekey(room)), todayStr());
+  var host = (/^https:\/\/([^\/?#:]+)/i.exec(url) || [])[1] || '';
+  host = host.toLowerCase();
+  if (!/\./.test(host) || /^[\d.]+$/.test(host) || /^\[/.test(host) || /(^|\.)(localhost|local|internal|lan|home)$/.test(host)) {
+    throw new Error('That doesn\'t look like a calendar link.');
+  }
+  return url;
+}
+
+function linkCalendar(room, name, url, b) {
+  room = cleanRoom(room); name = cleanName(name);
+  url = checkFeedUrl(url);
+  var ev = readJson(ekey(room)), given = '';
+  var existing = readJson(mkey(room, name));
+  if (existing && existing.key && !(b && b.key === existing.key) && !isHost(ev, b)) needMember(existing, ev, b);  // throws
+  var dates = roomDates(ev, todayStr());
   var busy = fetchBusy(url, dates); // fails here if the link is wrong
-  addMember(room, name);
   withLock(function () {
     var key = mkey(room, name), m = readJson(key);
-    m.feed = url; m.busySlots = busy; delete m.busy; m.synced = Date.now(); m.error = '';
+    if (!m) {
+      if (memberKeys(room).length >= MAX_PEOPLE) throw new Error('This event is full (' + MAX_PEOPLE + ' people).');
+      m = { name: name, days: {}, joined: Date.now(), key: newKey() }; given = m.key;
+    } else given = needMember(m, ev, b);
+    m.feed = url; m.busySlots = busy; delete m.busy; m.synced = Date.now(); m.error = ''; m.updated = Date.now();
     m.span = 'v2|' + (dates[0] || '') + '|' + (dates[dates.length - 1] || '');
     store().setProperty(key, JSON.stringify(m));
   });
-  return getRoom(room);
+  return withKey(getRoom(room, { key: given || (b && b.key), hostKey: b && b.hostKey }), given);
 }
 
-function unlinkCalendar(room, name) {
+function unlinkCalendar(room, name, b) {
   room = cleanRoom(room);
+  var ev = readJson(ekey(room)), given = '';
   withLock(function () {
     var key = mkey(room, cleanName(name)), m = readJson(key);
     if (!m) return;
+    given = needMember(m, ev, b);
     delete m.feed; delete m.busy; delete m.busySlots; delete m.synced; delete m.span; delete m.error;
     store().setProperty(key, JSON.stringify(m));
   });
-  return getRoom(room);
+  return withKey(getRoom(room, { key: given || (b && b.key), hostKey: b && b.hostKey }), given);
+}
+
+// Read this person's calendar again right now (after a shift swap).
+function resyncCalendar(room, name, b) {
+  room = cleanRoom(room);
+  var ev = readJson(ekey(room)), key = mkey(room, cleanName(name)), m = readJson(key);
+  if (!m || !m.feed) throw new Error('No calendar is linked.');
+  if (m.key && !(b && b.key === m.key) && !isHost(ev, b)) needMember(m, ev, b);   // throws
+  var dates = roomDates(ev, todayStr());
+  syncMember(key, dates, 'v2|' + (dates[0] || '') + '|' + (dates[dates.length - 1] || ''));
+  return getRoom(room, b);
+}
+
+// calMode: 'free' = days with nothing on the calendar count as free; 'ask' = leave them unanswered.
+function setPrefs(room, name, b) {
+  room = cleanRoom(room);
+  var ev = readJson(ekey(room)), given = '';
+  withLock(function () {
+    var key = mkey(room, cleanName(name)), m = readJson(key);
+    if (!m) throw new Error('That person is no longer in the event.');
+    given = needMember(m, ev, b);
+    if (b.calMode === 'free' || b.calMode === 'ask') m.calMode = b.calMode;
+    m.updated = Date.now();
+    store().setProperty(key, JSON.stringify(m));
+  });
+  return withKey(getRoom(room, { key: given || (b && b.key), hostKey: b && b.hostKey }), given);
 }
 
 function syncMember(key, dates, span) {
@@ -272,7 +410,7 @@ function syncMember(key, dates, span) {
   return withLock(function () {
     var m = readJson(key);
     if (!m || m.feed !== before.feed) return m;
-    if (busy) { m.busySlots = busy; delete m.busy; }
+    if (busy) { if (JSON.stringify(busy) !== JSON.stringify(m.busySlots || {})) m.updated = Date.now(); m.busySlots = busy; delete m.busy; }
     m.error = error; m.synced = Date.now(); m.span = span;
     store().setProperty(key, JSON.stringify(m));
     return m;
@@ -282,12 +420,13 @@ function syncMember(key, dates, span) {
 function fetchBusy(url, dates) {
   var text;
   try {
-    var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true });
     if (res.getResponseCode() !== 200) throw new Error();
     text = res.getContentText();
   } catch (err) {
     throw new Error('Could not open that calendar link.'); // never echo the link
   }
+  if (text.length > 3000000) throw new Error('That calendar is too big to read.');
   if (text.indexOf('BEGIN:VCALENDAR') === -1) throw new Error('That link is not a calendar feed (.ics).');
   return busySlots(text, dates);
 }
@@ -450,7 +589,11 @@ function busySlots(text, dates) {
         parts.forEach(function (p) { if (p.wall >= wall && p.wall < wall + Math.max(length, DAY)) mark(p); });
       } else {
         var s = toEpoch(wall, ev.start.zone), e = s + length;
-        parts.forEach(function (p) { if (s < p.to && e > p.from) mark(p); });
+        parts.forEach(function (p) {
+          if (s < p.to && e > p.from) mark(p);
+          // overnight shift (6h+) that ends before 9am: that morning is for sleeping
+          else if (p.slot === 'm' && length >= 6 * 3600000 && e > p.from - 8 * 3600000 && e <= p.from + 3600000) mark(p);
+        });
       }
     });
   });
